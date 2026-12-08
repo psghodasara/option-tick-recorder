@@ -1,0 +1,13 @@
+{
+  "holidays": [
+    "2026-12-25"
+  ],
+  "specialSessions": [
+    {
+      "date": "2026-11-08",
+      "label": "Muhurat Trading",
+      "start": "18:00",
+      "end": "19:15"
+    }
+  ]
+}

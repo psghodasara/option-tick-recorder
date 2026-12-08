@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Option Chain Tick Recorder</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 16px; }
+    .container { max-width: 960px; margin: 0 auto; }
+    .header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; background: #1e293b; padding: 16px; border-radius: 10px; margin-bottom: 16px; }
+    .badge { padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+    .badge-on { background: #166534; color: #bbf7d0; }
+    .badge-off { background: #334155; color: #cbd5e1; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
+    .tab { background: #1e293b; border: 1px solid #334155; color: #cbd5e1; padding: 8px 14px; border-radius: 8px; cursor: pointer; }
+    .tab.active { background: #2563eb; border-color: #2563eb; color: #fff; }
+    .card { background: #1e293b; padding: 16px; border-radius: 10px; margin-bottom: 16px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin-bottom: 12px; }
+    input, select { width: 100%; box-sizing: border-box; padding: 8px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #fff; }
+    button { background: #2563eb; color: #fff; border: none; padding: 8px 14px; border-radius: 6px; cursor: pointer; font-weight: 500; }
+    button.danger { background: #dc2626; }
+    button.secondary { background: #475569; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #334155; }
+    pre { background: #020617; padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 12px; max-height: 400px; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+<div class="container">
+  <div class="header">
+    <div>
+      <h2 style="margin:0 0 4px 0;">5s Option Chain Recorder</h2>
+      <div id="meta" style="font-size:13px; color:#94a3b8;">Loading IST status...</div>
+    </div>
+    <div style="display:flex; gap:8px; align-items:center;">
+      <span id="recBadge" class="badge badge-off">IDLE</span>
+      <button onclick="control('start')">Test Start</button>
+      <button class="secondary" onclick="control('stop')">Stop</button>
+    </div>
+  </div>
+
+  <div class="tabs">
+    <button class="tab active" onclick="showTab('files', this)">CSV Downloads</button>
+    <button class="tab" onclick="showTab('scripts', this)">Scripts Settings</button>
+    <button class="tab" onclick="showTab('holidays', this)">Market Holidays</button>
+    <button class="tab" onclick="showTab('logs', this)">Diagnostic & Error Logs</button>
+  </div>
+
+  <div id="tab-files" class="card">
+    <h3 style="margin-top:0;">Recorded Daily CSV Files (Long Format)</h3>
+    <div id="filesList">Loading files...</div>
+  </div>
+
+  <div id="tab-scripts" class="card hidden">
+    <h3 style="margin-top:0;">Add / Update Option Script</h3>
+    <form onsubmit="saveScript(event)">
+      <div class="grid">
+        <div><label>Symbol</label><input id="s_symbol" placeholder="e.g. BANKNIFTY" required /></div>
+        <div><label>Spot Exchange</label><select id="s_spotExch"><option value="nse_cm">nse_cm</option><option value="bse_cm">bse_cm</option></select></div>
+        <div><label>Spot Token/Name</label><input id="s_spotTok" placeholder="Nifty Bank" required /></div>
+        <div><label>Option Exchange</label><select id="s_optExch"><option value="nse_fo">nse_fo</option><option value="bse_fo">bse_fo</option></select></div>
+        <div><label>Strike Step</label><input id="s_step" type="number" value="100" required /></div>
+        <div><label>Strike Depth (±N)</label><input id="s_depth" type="number" value="10" required /></div>
+        <div><label>Expiry Mode</label><select id="s_exp"><option value="NEAREST_WEEKLY">NEAREST_WEEKLY</option><option value="NEXT_WEEKLY">NEXT_WEEKLY</option></select></div>
+      </div>
+      <button type="submit">Save Script</button>
+      <button type="button" class="secondary" onclick="control('reload')">Reload Active Session</button>
+    </form>
+    <h4>Configured Scripts</h4>
+    <table><thead><tr><th>Symbol</th><th>Exchanges</th><th>Step / Depth</th><th>Expiry</th><th>Action</th></tr></thead><tbody id="scriptsBody"></tbody></table>
+  </div>
+
+  <div id="tab-holidays" class="card hidden">
+    <h3 style="margin-top:0;">NSE / BSE Market Holidays</h3>
+    <div style="display:flex; gap:8px; max-width:360px; margin-bottom:14px;">
+      <input id="h_date" type="date" />
+      <button onclick="addHoliday()">Add Holiday</button>
+    </div>
+    <div id="holidaysList"></div>
+  </div>
+
+  <div id="tab-logs" class="card hidden">
+    <div style="display:flex; gap:8px; margin-bottom:10px;">
+      <button onclick="loadLogs('daily')">Today's Diagnostic Log</button>
+      <button class="danger" onclick="loadLogs('error')">Error Log</button>
+    </div>
+    <pre id="logBox">Click a log button above...</pre>
+  </div>
+</div>
+
+<script>
+  function showTab(name, btn) {
+    document.querySelectorAll('[id^="tab-"]').forEach(el => el.classList.add('hidden'));
+    document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
+    document.getElementById('tab-' + name).classList.remove('hidden');
+    btn.classList.add('active');
+    if (name === 'logs') loadLogs('daily');
+  }
+
+  async function refreshAll() {
+    const st = await (await fetch('/api/status')).json();
+    document.getElementById('meta').textContent = `${st.istTime} | Mode: ${st.recorder.mode} | ${st.market.reason} | Tokens: ${st.recorder.totalTokens}/3000`;
+    const badge = document.getElementById('recBadge');
+    badge.textContent = st.recorder.isRecording ? `RECORDING (${st.recorder.lastFlushAt || '...'})` : 'IDLE';
+    badge.className = 'badge ' + (st.recorder.isRecording ? 'badge-on' : 'badge-off');
+
+    const files = await (await fetch('/api/files')).json();
+    let fHtml = '';
+    for (const [sym, arr] of Object.entries(files)) {
+      fHtml += `<h4>${sym}</h4><table><tr><th>Date</th><th>Storage</th><th>Size</th><th>Download</th></tr>`;
+      for (const f of arr) {
+        fHtml += `<tr><td>${f.date}</td><td>${f.compressed ? 'Gzip Archive' : 'Live CSV'}</td><td>${f.sizeMB} MB</td><td><a href="/api/download/${sym}/${f.date}" style="color:#60a5fa;">Download CSV</a></td></tr>`;
+      }
+      fHtml += '</table>';
+    }
+    document.getElementById('filesList').innerHTML = fHtml || '<p>No CSV files recorded yet.</p>';
+
+    const scripts = await (await fetch('/api/scripts')).json();
+    document.getElementById('scriptsBody').innerHTML = scripts.map(s =>
+      `<tr><td><b>${s.symbol}</b></td><td>${s.spotExchange} / ${s.optExchange}</td><td>${s.strikeStep} (±${s.strikeDepth})</td><td>${s.expiryMode}</td><td><button class="danger" onclick="delScript('${s.symbol}')">Delete</button></td></tr>`
+    ).join('');
+
+    const hol = await (await fetch('/api/holidays')).json();
+    document.getElementById('holidaysList').innerHTML = hol.holidays.map(d =>
+      `<span style="display:inline-block;background:#334155;padding:6px 10px;border-radius:6px;margin:4px;">${d} <a href="#" onclick="delHoliday('${d}');return false;" style="color:#f87171;margin-left:6px;">×</a></span>`
+    ).join('');
+  }
+
+  async function control(act) { await fetch('/api/control/' + act, { method: 'POST' }); refreshAll(); }
+  async function saveScript(e) {
+    e.preventDefault();
+    await fetch('/api/scripts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        symbol: s_symbol.value, spotExchange: s_spotExch.value, spotToken: s_spotTok.value,
+        optExchange: s_optExch.value, strikeStep: s_step.value, strikeDepth: s_depth.value, expiryMode: s_exp.value
+      })
+    });
+    e.target.reset();
+    refreshAll();
+  }
+  async function delScript(sym) { await fetch('/api/scripts/' + sym, { method: 'DELETE' }); refreshAll(); }
+  async function addHoliday() {
+    if (!h_date.value) return;
+    await fetch('/api/holidays', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ date: h_date.value }) });
+    refreshAll();
+  }
+  async function delHoliday(d) { await fetch('/api/holidays/' + d, { method: 'DELETE' }); refreshAll(); }
+  async function loadLogs(type) {
+    document.getElementById('logBox').textContent = await (await fetch('/api/logs/' + type)).text();
+  }
+
+  refreshAll();
+  setInterval(refreshAll, 5000);
+</script>
+</body>
+</html>

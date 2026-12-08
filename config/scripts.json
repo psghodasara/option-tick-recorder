@@ -1,0 +1,22 @@
+[
+  {
+    "symbol": "NIFTY",
+    "enabled": true,
+    "spotExchange": "nse_cm",
+    "spotToken": "Nifty 50",
+    "optExchange": "nse_fo",
+    "strikeStep": 50,
+    "strikeDepth": 10,
+    "expiryMode": "NEAREST_WEEKLY"
+  },
+  {
+    "symbol": "SENSEX",
+    "enabled": true,
+    "spotExchange": "bse_cm",
+    "spotToken": "SENSEX",
+    "optExchange": "bse_fo",
+    "strikeStep": 100,
+    "strikeDepth": 10,
+    "expiryMode": "NEAREST_WEEKLY"
+  }
+]
