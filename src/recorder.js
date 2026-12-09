@@ -15,6 +15,12 @@ class TickRecorder {
     this.tickInterval = null;
     this.activePlans = new Map();
     this.lastFlushAt = null;
+    this.broker.on('disconnected', () => {
+      if (this.isRecording) {
+        logger.warn('Broker WebSocket disconnected during active session -> resetting for scheduler auto-reconnect');
+        this.stopSession({ compress: false }).catch(() => {});
+      }
+    });
   }
 
   async startSession(scripts) {

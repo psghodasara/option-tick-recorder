@@ -1,3 +1,4 @@
+const dns = require('dns');
 const EventEmitter = require('events');
 const axios = require('axios');
 axios.defaults.timeout = 15000;
@@ -44,6 +45,29 @@ function generateTotp(base32Secret) {
       (hmac[offset + 3] & 0xff)) %
     1000000;
   return code.toString().padStart(6, '0');
+}
+
+
+function nat64Lookup(hostname, options, callback) {
+  if (typeof options === 'function') {
+    callback = options;
+    options = {};
+  }
+  const resolver = new dns.Resolver();
+  resolver.setServers(['[2a00:1098:2b::1]', '[2a01:4ff:f0:9876::1]']);
+  resolver.resolve4(hostname, (err, addrs) => {
+    if (err || !addrs || !addrs.length) {
+      return dns.lookup(hostname, options, callback);
+    }
+    const p = addrs[0].split('.').map(Number);
+    const hex1 = ((p[0] << 8) | p[1]).toString(16);
+    const hex2 = ((p[2] << 8) | p[3]).toString(16);
+    const nat64Addr = `2a01:4f8:c2c:123f:64:5:${hex1}:${hex2}`;
+    if (options && options.all) {
+      return callback(null, [{ address: nat64Addr, family: 6 }]);
+    }
+    return callback(null, nat64Addr, 6);
+  });
 }
 
 class BrokerAdapter extends EventEmitter {
@@ -198,7 +222,7 @@ class BrokerAdapter extends EventEmitter {
       }
       const wsUrl = this.session.feedUrl.replace(/^https:/i, 'wss:');
       logger.info(`Connecting to Kotak native_batch WebSocket: ${wsUrl}`);
-      this.ws = new WebSocket(wsUrl);
+      this.ws = new WebSocket(wsUrl, { lookup: nat64Lookup });
       this.ws.binaryType = 'nodebuffer';
 
       let settled = false;
@@ -370,7 +394,7 @@ class BrokerAdapter extends EventEmitter {
   }
 
   async resolveOptionChain(scriptCfg) {
-    const segment = scriptCfg.exchange === 'bse_fo' ? 'bse_fo' : 'nse_fo';
+    const segment = (scriptCfg.optExchange || scriptCfg.exchange) === 'bse_fo' ? 'bse_fo' : 'nse_fo';
     const rows = this.scripCache.get(segment) || [];
     const sym = scriptCfg.symbol.toUpperCase();
 
