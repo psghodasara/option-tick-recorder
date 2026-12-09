@@ -51,6 +51,7 @@ class MarketScheduler {
   }
 
   async evaluate() {
+    try {
     if (this.manualOverride) return;
     const status = this.isMarketOpenNow();
 
@@ -60,6 +61,9 @@ class MarketScheduler {
     } else if (!status.open && this.recorder.isRecording) {
       logger.info(`Market window ended (${status.reason}) -> Stopping & compressing`);
       await this.recorder.stopSession({ compress: true });
+    }
+    } catch (err) {
+      logger.error('Scheduler evaluation error (will retry next tick)', err);
     }
   }
 }

@@ -1,8 +1,23 @@
 const EventEmitter = require('events');
 const axios = require('axios');
+axios.defaults.timeout = 15000;
 const WebSocket = require('ws');
 const crypto = require('crypto');
 const logger = require('./logger');
+
+const EXCHANGE_ID_TO_STR = {
+  0: 'none',
+  1: 'nse_cm',
+  2: 'nse_fo',
+  3: 'cde_fo',
+  4: 'nse_com',
+  5: 'bse_cm',
+  6: 'bse_fo',
+  7: 'bse_cd',
+  8: 'bse_co',
+  9: 'mcx_fo',
+  10: 'ncd_co'
+};
 
 function generateTotp(base32Secret) {
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -40,6 +55,15 @@ class BrokerAdapter extends EventEmitter {
     this.session = null;
     this.scripCache = new Map();
     this.latestQuotes = new Map();
+    this.dividers = {
+      nse_cm: 100,
+      nse_fo: 100,
+      bse_cm: 100,
+      bse_fo: 100,
+      mcx_fo: 100,
+      cde_fo: 10000000,
+      bse_cd: 10000000
+    };
   }
 
   async connect() {
@@ -61,7 +85,8 @@ class BrokerAdapter extends EventEmitter {
       const headers = {
         Authorization: accessToken,
         'neo-fin-key': 'neotradeapi',
-        'Content-Type': 'application/json'
+        'Content-Type': 'application/json',
+        'Connection': 'close'
       };
 
       const otp = generateTotp(totpSecret);
@@ -84,69 +109,83 @@ class BrokerAdapter extends EventEmitter {
         }
       );
 
+      const d = step2.data.data;
       this.session = {
-        token: step2.data.data.token,
-        sid: step2.data.data.sid,
-        baseUrl: step2.data.data.baseUrl
+        ucc,
+        token: d.token,
+        sid: d.sid,
+        baseUrl: d.baseUrl,
+        feedUrl: d.feedUrl
       };
 
-      logger.info(`Kotak Neo login successful (baseUrl: ${this.session.baseUrl})`);
+      logger.info(`Kotak Neo login successful (baseUrl: ${this.session.baseUrl}, feedUrl: ${this.session.feedUrl})`);
       await this.loadScripMasters();
       await this.openWebSocket();
     } catch (err) {
-      const kotakMsg = err.response?.data ? JSON.stringify(err.response.data) : err.message;
-      logger.error(`Kotak Neo authentication failed -> ${kotakMsg}`);
+      const msg = err.response?.data ? JSON.stringify(err.response.data) : err.message;
+      logger.error(`Kotak Neo authentication failed -> ${msg}`);
       throw err;
     }
   }
-  
+
   async loadScripMasters() {
-    let urls = [];
+    if (this.scripCache.size > 0) return;
+
+    const today = logger.getIstParts().dateStr;
+    let urls = [
+      `https://lapi.kotaksecurities.com/wso2-scripmaster/v1/prod/${today}/transformed/nse_fo.csv`,
+      `https://lapi.kotaksecurities.com/wso2-scripmaster/v1/prod/${today}/transformed-v1/bse_fo.csv`
+    ];
+
     try {
-      const rawTok = (process.env.KOTAK_ACCESS_TOKEN || "").trim().replace(/^Bearer\s+/i, "");
-      const res = await axios.get(`${this.session.baseUrl}/script-details/1.0/masterscrip/file-paths`, {
-        headers: { Authorization: rawTok }
+      const resp = await axios.get(`${this.session.baseUrl}/script-details/1.0/masterscrip/file-paths`, {
+        headers: {
+          Authorization: (process.env.KOTAK_ACCESS_TOKEN || '').trim(),
+          'neo-fin-key': 'neotradeapi'
+        }
       });
-      urls = res.data?.data?.filesPaths || [];
+      if (resp.data?.data?.filesPaths) {
+        urls = resp.data.data.filesPaths.filter((u) => u.includes('nse_fo') || u.includes('bse_fo'));
+      }
     } catch (e) {
-      logger.warn(`file-paths API returned ${e.response?.status || e.message}, using direct Kotak S3 scrip URLs`);
+      logger.warn(`file-paths API returned ${e.message}, using direct Kotak S3 scrip URLs`);
     }
-
-    if (urls.length === 0) {
-      const todayIst = logger.getIstParts().dateStr;
-      const base = `https://lapi.kotaksecurities.com/wso2-scripmaster/v1/prod/${todayIst}/transformed`;
-      urls = [`${base}/nse_fo.csv`, `${base}/bse_fo.csv`];
-    }
-
-    const allowedSymbols = new Set(["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"]);
 
     for (const url of urls) {
-      if (!url.includes("nse_fo") && !url.includes("bse_fo")) continue;
-      const key = url.includes("nse_fo") ? "nse_fo" : "bse_fo";
-      const csvRes = await axios.get(url, { responseType: "text" });
-      const filtered = this.parseFilteredCsvRows(csvRes.data, allowedSymbols);
-      this.scripCache.set(key, filtered);
-      logger.info(`Loaded scrip master: ${key} (${filtered.length} relevant contracts)`);
+      try {
+        const segment = url.includes('bse_fo') ? 'bse_fo' : 'nse_fo';
+        const csvResp = await axios.get(url, { responseType: 'text' });
+        const rows = this.parseCsvRows(csvResp.data);
+        this.scripCache.set(segment, rows);
+        logger.info(`Loaded scrip master: ${segment} (${rows.length} relevant contracts)`);
+      } catch (err) {
+        logger.error(`Failed downloading scrip master ${url}`, err);
+      }
     }
   }
 
-  parseFilteredCsvRows(rawText, allowedSymbols) {
-    const lines = rawText.split(/\r?\n/);
+  parseCsvRows(csvText) {
+    const lines = csvText.split(/\r?\n/);
     if (lines.length < 2) return [];
-    const headers = lines[0].split(",").map((h) => h.trim());
-    const symIdx = headers.findIndex((h) => h === "pSymbolName" || h === "pSymbol");
+    const clean = (s) => (s || '').replace(/^"|"$/g, '').trim();
+    const headers = lines[0].split(',').map(clean);
+    const allowedSymbols = ['NIFTY', 'SENSEX', 'BSX', 'BANKNIFTY', 'FINNIFTY'];
     const rows = [];
-
     for (let i = 1; i < lines.length; i++) {
       const line = lines[i];
       if (!line) continue;
-      const cols = line.split(",");
-      const sym = symIdx >= 0 ? (cols[symIdx] || "").trim().toUpperCase() : "";
-      if (symIdx >= 0 && !allowedSymbols.has(sym)) continue;
-      const obj = {};
-      for (let j = 0; j < headers.length; j++) {
-        obj[headers[j]] = (cols[j] || "").trim();
+      const upper = line.toUpperCase();
+      let matched = false;
+      for (const s of allowedSymbols) {
+        if (upper.includes(`,${s},`) || upper.includes(`"${s}"`)) {
+          matched = true;
+          break;
+        }
       }
+      if (!matched) continue;
+      const cols = line.split(',');
+      const obj = {};
+      for (let j = 0; j < headers.length; j++) obj[headers[j]] = clean(cols[j]);
       rows.push(obj);
     }
     return rows;
@@ -154,225 +193,310 @@ class BrokerAdapter extends EventEmitter {
 
   openWebSocket() {
     return new Promise((resolve, reject) => {
-      const wsUrl = 'wss://wstreamer.kotaksecurities.com/feed';
+      if (!this.session?.feedUrl) {
+        return reject(new Error('Missing data.feedUrl from Kotak tradeApiValidate response'));
+      }
+      const wsUrl = this.session.feedUrl.replace(/^https:/i, 'wss:');
+      logger.info(`Connecting to Kotak native_batch WebSocket: ${wsUrl}`);
       this.ws = new WebSocket(wsUrl);
-      this.ws.binaryType = 'arraybuffer';
+      this.ws.binaryType = 'nodebuffer';
+
+      let settled = false;
+      const authTimeout = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          reject(new Error('Timed out waiting for Kotak WebSocket auth response (1117)'));
+        }
+      }, 15000);
 
       this.ws.on('open', () => {
         const authPayload = JSON.stringify({
-          type: 'cn',
-          Authorization: this.session.token,
-          Sid: this.session.sid,
-          source: 'WEB'
+          user: this.session.ucc,
+          auth: this.session.sid,
+          format: 'native_batch',
+          source: 'NEOTRADEAPI',
+          sdk_version: 1.1,
+          sdk_date: ''
         });
         this.ws.send(authPayload);
-        logger.info('Connected to Kotak Neo Market Data WebSocket v2');
-        this.emit('connected');
-        resolve();
       });
 
-      this.ws.on('message', (data) => {
-        this.handleIncomingFrame(data);
+      this.ws.on('message', (data, isBinary) => {
+        if (!isBinary) {
+          const text = data.toString('utf8');
+          try {
+            const msg = JSON.parse(text);
+            if (msg.message_code === 1117 || msg.message_code === 1119) {
+              if (msg.exchanges) {
+                for (const [exch, info] of Object.entries(msg.exchanges)) {
+                  if (info && typeof info.divider === 'number') {
+                    this.dividers[exch] = info.divider;
+                  }
+                }
+              }
+              if (msg.message_code === 1117 && !settled) {
+                settled = true;
+                clearTimeout(authTimeout);
+                logger.info('Connected & authenticated to Kotak Neo native_batch WebSocket');
+                this.emit('connected');
+                resolve();
+              }
+            } else if (msg.message_code === 1120) {
+              const err = new Error(`Kotak WebSocket Auth Failed: ${msg.message || text}`);
+              if (!settled) {
+                settled = true;
+                clearTimeout(authTimeout);
+                reject(err);
+              }
+            } else if (msg.message_code === 1109) {
+              const count = msg.data ? Object.keys(msg.data).length : 0;
+              logger.info(`Subscription confirmed (1109): ${count} instruments active`);
+            }
+          } catch (_) {
+            // Ignore non-JSON control text
+          }
+          return;
+        }
+
+        const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+        this.handleBinaryBatch(buf);
       });
 
       this.ws.on('close', (code) => {
         logger.warn(`Kotak WebSocket closed (code: ${code})`);
         this.emit('disconnected');
+        if (!settled) {
+          settled = true;
+          clearTimeout(authTimeout);
+          reject(new Error(`Kotak WebSocket closed before auth (code: ${code})`));
+        }
       });
 
       this.ws.on('error', (err) => {
         logger.error('Kotak WebSocket error', err);
-        reject(err);
+        if (!settled) {
+          settled = true;
+          clearTimeout(authTimeout);
+          reject(err);
+        }
       });
     });
   }
 
-  handleIncomingFrame(data) {
-    if (typeof data === 'string') {
-      try {
-        const parsed = JSON.parse(data);
-        if (Array.isArray(parsed)) {
-          for (const item of parsed) {
-            if (item.tk && item.e) {
-              const id = `${item.e}|${item.tk}`;
-              const prev = this.latestQuotes.get(id) || {};
-              this.latestQuotes.set(id, {
-                ltp: parseFloat(item.ltp ?? prev.ltp ?? 0),
-                bid: parseFloat(item.bp ?? prev.bid ?? 0),
-                ask: parseFloat(item.sp ?? prev.ask ?? 0),
-                bidQty: parseInt(item.bq ?? prev.bidQty ?? 0, 10),
-                askQty: parseInt(item.sq ?? prev.askQty ?? 0, 10),
-                oi: parseInt(item.oi ?? prev.oi ?? 0, 10),
-                volume: parseInt(item.v ?? prev.volume ?? 0, 10),
-                updatedAt: Date.now()
-              });
-            }
-          }
-        }
-      } catch (_) {}
+  handleBinaryBatch(frame) {
+    let offset = 0;
+    while (offset + 2 <= frame.length) {
+      const size = frame.readUInt16LE(offset);
+      if (size < 9 || offset + size > frame.length) break;
+      this.decodePacket(frame.subarray(offset, offset + size));
+      offset += size;
+    }
+  }
+
+  decodePacket(pkt) {
+    const messageCode = pkt.readUInt16LE(2);
+    const exchangeId = pkt.readInt8(4);
+    const level = pkt.readUInt8(5);
+    const exch = EXCHANGE_ID_TO_STR[exchangeId] || 'nse_fo';
+    const divider = this.dividers[exch] || 100;
+
+    if (messageCode === 7207 && pkt.length >= 66) {
+      const token = pkt.readUInt32LE(9);
+      const indexVal = pkt.readInt32LE(29) / divider;
+      const rawName = pkt.subarray(66, Math.min(87, pkt.length)).toString('utf8').split('\0')[0].trim().toUpperCase();
+      const now = Date.now();
+      for (const key of [`${exch}|INDEX`, `${exch}|${token}`, rawName ? `${exch}|${rawName}` : null]) {
+        if (!key) continue;
+        const prev = this.latestQuotes.get(key) || {};
+        this.latestQuotes.set(key, { ...prev, ltp: indexVal, updatedAt: now });
+      }
       return;
     }
 
-    const buf = Buffer.from(data);
-    if (buf.length < 24) return;
-    try {
-      let offset = 0;
-      const msgType = buf.readUInt8(offset);
-      offset += 1;
-      if (msgType !== 1 && msgType !== 2) return;
-      const exchLen = buf.readUInt8(offset);
-      offset += 1;
-      const exch = buf.toString('utf8', offset, offset + exchLen);
-      offset += exchLen;
-      const tokLen = buf.readUInt8(offset);
-      offset += 1;
-      const token = buf.toString('utf8', offset, offset + tokLen);
-      offset += tokLen;
-
-      if (offset + 40 <= buf.length) {
-        const ltp = buf.readDoubleBE(offset);
-        const bid = buf.readDoubleBE(offset + 8);
-        const ask = buf.readDoubleBE(offset + 16);
-        const oi = Number(buf.readBigInt64BE(offset + 24));
-        const volume = Number(buf.readBigInt64BE(offset + 32));
-        this.latestQuotes.set(`${exch}|${token}`, {
+    if (messageCode === 7208) {
+      if (level === 1 && pkt.length >= 37) {
+        const token = pkt.readUInt32LE(9);
+        const ltp = pkt.readUInt32LE(21) / divider;
+        const id = `${exch}|${token}`;
+        const prev = this.latestQuotes.get(id) || {};
+        this.latestQuotes.set(id, {
+          ...prev,
           ltp,
-          bid: bid || ltp,
-          ask: ask || ltp,
-          bidQty: 750,
-          askQty: 750,
+          updatedAt: Date.now()
+        });
+        return;
+      }
+
+      if ((level === 2 || level === 4 || level === 8) && pkt.length >= 144) {
+        const token = pkt.readUInt32LE(9);
+        const volume = Number(pkt.readBigInt64LE(29));
+        const ltp = pkt.readUInt32LE(69) / divider;
+        const rawBuyCount = pkt.readUInt32LE(89);
+        const rawSellCount = pkt.readUInt32LE(93);
+        const oi = pkt.readUInt32LE(103);
+
+        const buyCount = level === 4 ? 1 : rawBuyCount;
+        const sellCount = level === 4 ? 1 : rawSellCount;
+
+        let bid = 0;
+        let bidQty = 0;
+        let ask = 0;
+        let askQty = 0;
+
+        let rowOffset = 144;
+        if (buyCount > 0 && rowOffset + 16 <= pkt.length) {
+          bidQty = Number(pkt.readBigInt64LE(rowOffset));
+          bid = pkt.readInt32LE(rowOffset + 8) / divider;
+        }
+        rowOffset += buyCount * 16;
+        if (sellCount > 0 && rowOffset + 16 <= pkt.length) {
+          askQty = Number(pkt.readBigInt64LE(rowOffset));
+          ask = pkt.readInt32LE(rowOffset + 8) / divider;
+        }
+
+        const id = `${exch}|${token}`;
+        this.latestQuotes.set(id, {
+          ltp,
+          bid,
+          ask,
+          bidQty,
+          askQty,
           oi,
           volume,
           updatedAt: Date.now()
         });
       }
-    } catch (err) {
-      logger.warn('Binary packet parse skip', err);
     }
   }
 
   async resolveOptionChain(scriptCfg) {
-    if (this.mode === 'MOCK') {
-      const baseSpot = scriptCfg.symbol === 'NIFTY' ? 24500 : scriptCfg.symbol === 'SENSEX' ? 81200 : 52000;
-      const atm = Math.round(baseSpot / scriptCfg.strikeStep) * scriptCfg.strikeStep;
-      const expiry = '2026-12-10';
-      const contracts = [];
+    const segment = scriptCfg.exchange === 'bse_fo' ? 'bse_fo' : 'nse_fo';
+    const rows = this.scripCache.get(segment) || [];
+    const sym = scriptCfg.symbol.toUpperCase();
 
-      for (let i = -scriptCfg.strikeDepth; i <= scriptCfg.strikeDepth; i++) {
-        const strike = atm + i * scriptCfg.strikeStep;
-        for (const type of ['CE', 'PE']) {
-          const token = `${scriptCfg.symbol}_${strike}_${type}`;
-          contracts.push({
-            exchange: scriptCfg.optExchange,
-            token,
-            expiry,
-            strike,
-            type
-          });
-        }
+    const getField = (row, pattern) => {
+      const key = Object.keys(row).find((k) => pattern.test(k));
+      return key ? row[key] : '';
+    };
+
+    const optRows = rows.filter((r) => {
+      const pSymbolName = String(getField(r, /^pSymbolName$/i)).toUpperCase();
+      const optType = String(getField(r, /OptionType$/i)).toUpperCase();
+      const symMatch = pSymbolName === sym || (sym === 'SENSEX' && pSymbolName === 'BSX');
+      return symMatch && (optType === 'CE' || optType === 'PE');
+    });
+
+    const expiryMap = new Map();
+    for (const r of optRows) {
+      const rawExp = String(getField(r, /^lExpiryDate$/i) || getField(r, /^pExpiryDate$/i)).trim();
+      const expEpoch = Number(rawExp);
+      let isoDate = rawExp;
+      if (!Number.isNaN(expEpoch) && expEpoch > 100000000) {
+        const ms = expEpoch > 1e11 ? expEpoch : (segment === 'bse_fo' ? expEpoch : expEpoch + 315532800) * 1000;
+        isoDate = new Date(ms).toISOString().slice(0, 10);
       }
-      return {
-        spotKey: `${scriptCfg.spotExchange}|${scriptCfg.spotToken}`,
-        spotInitial: baseSpot,
-        expiry,
-        contracts
-      };
+      if (!expiryMap.has(isoDate)) expiryMap.set(isoDate, []);
+      expiryMap.get(isoDate).push(r);
     }
 
-    const foRows = this.scripCache.get(scriptCfg.optExchange) || [];
-    const matching = foRows.filter(
-      (r) => r.pSymbolName === scriptCfg.symbol && (r.pOptionType === 'CE' || r.pOptionType === 'PE')
-    );
-
     const todayStr = logger.getIstParts().dateStr;
-    const expiries = [...new Set(matching.map((r) => r.pExpiryDate).filter((d) => d >= todayStr))].sort();
-    const targetExpiry =
-      scriptCfg.expiryMode === 'NEXT_WEEKLY' && expiries[1] ? expiries[1] : expiries[0];
+    const sortedExpiries = Array.from(expiryMap.keys())
+      .filter((d) => d >= todayStr)
+      .sort()
+      .slice(0, scriptCfg.expiriesCount || 2);
 
-    const spotRows = this.scripCache.get(scriptCfg.spotExchange) || [];
-    const spotRow = spotRows.find(
-      (r) => r.pSymbolName === scriptCfg.spotToken || r.pTrdSymbol === scriptCfg.spotToken
-    );
-    const spotTok = spotRow ? spotRow.pSymbol : scriptCfg.spotToken;
+    const strikesUp = Number(scriptCfg.strikesUp || 20);
+    const strikesDown = Number(scriptCfg.strikesDown || 20);
+    const step = sym === 'SENSEX' ? 100 : 50;
+    const spotId = `${sym === 'SENSEX' ? 'bse_cm' : 'nse_cm'}|INDEX`;
+    const liveSpot = this.latestQuotes.get(spotId)?.ltp || 0;
 
-    this.subscribeTokens([{ exchange: scriptCfg.spotExchange, token: spotTok }]);
-    await new Promise((r) => setTimeout(r, 1500));
+    const contracts = [];
+    for (const exp of sortedExpiries) {
+      const list = expiryMap.get(exp) || [];
+      for (const r of list) {
+        const rawStrike = Number(getField(r, /StrikePrice/i) || 0);
+        const strike = rawStrike > 100000 ? rawStrike / 100 : rawStrike;
+        if (liveSpot > 0) {
+          const atm = Math.round(liveSpot / step) * step;
+          if (strike < atm - strikesDown * step || strike > atm + strikesUp * step) continue;
+        }
+        contracts.push({
+          token: String(getField(r, /^pSymbol$/i) || getField(r, /^pTok$/i)).trim(),
+          exchange: segment,
+          symbol: String(getField(r, /^pTrdSymbol$/i)).trim(),
+          expiry: exp,
+          strike,
+          type: String(getField(r, /OptionType$/i)).toUpperCase()
+        });
+      }
+    }
 
-    const liveSpot = this.latestQuotes.get(`${scriptCfg.spotExchange}|${spotTok}`)?.ltp || 24500;
-    const atm = Math.round(liveSpot / scriptCfg.strikeStep) * scriptCfg.strikeStep;
-    const minStrike = atm - scriptCfg.strikeDepth * scriptCfg.strikeStep;
-    const maxStrike = atm + scriptCfg.strikeDepth * scriptCfg.strikeStep;
-
-    const contracts = matching
-      .filter((r) => {
-        const st = parseFloat(r.dStrikePrice) / 100;
-        return r.pExpiryDate === targetExpiry && st >= minStrike && st <= maxStrike;
-      })
-      .map((r) => ({
-        exchange: scriptCfg.optExchange,
-        token: r.pSymbol,
-        expiry: r.pExpiryDate,
-        strike: parseFloat(r.dStrikePrice) / 100,
-        type: r.pOptionType
-      }));
+    const spotToken = sym === 'SENSEX' ? 'SENSEX' : 'Nifty 50';
+    const spotExchange = sym === 'SENSEX' ? 'bse_cm' : 'nse_cm';
 
     return {
-      spotKey: `${scriptCfg.spotExchange}|${spotTok}`,
-      spotInitial: liveSpot,
-      expiry: targetExpiry,
-      contracts
+      symbol: sym,
+      expiries: sortedExpiries,
+      contracts,
+      spotToken,
+      spotExchange
     };
   }
 
-  subscribeTokens(items) {
-    if (this.mode === 'MOCK') {
-      if (!this.mockTimer) {
-        this.mockTimer = setInterval(() => {
-          for (const [key, q] of this.latestQuotes.entries()) {
-            const delta = (Math.random() - 0.495) * (q.ltp * 0.004);
-            const nextLtp = Math.max(0.5, Number((q.ltp + delta).toFixed(2)));
-            q.ltp = nextLtp;
-            q.bid = Number((nextLtp - 0.15).toFixed(2));
-            q.ask = Number((nextLtp + 0.15).toFixed(2));
-            q.oi += Math.floor((Math.random() - 0.4) * 500);
-            q.volume += Math.floor(Math.random() * 300);
-            q.updatedAt = Date.now();
-            this.latestQuotes.set(key, q);
-          }
-        }, 1000);
-      }
-      for (const item of items) {
-        const id = `${item.exchange}|${item.token}`;
-        if (!this.latestQuotes.has(id)) {
-          const seedPrice = item.seedPrice || Number((80 + Math.random() * 220).toFixed(2));
-          this.latestQuotes.set(id, {
-            ltp: seedPrice,
-            bid: Number((seedPrice - 0.15).toFixed(2)),
-            ask: Number((seedPrice + 0.15).toFixed(2)),
-            bidQty: 750,
-            askQty: 900,
-            oi: 1250000,
-            volume: 25000,
-            updatedAt: Date.now()
-          });
-        }
-      }
-      return;
+  async subscribe(tokens) {
+    if (this.mode === 'MOCK') return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      throw new Error('Cannot subscribe: Kotak WebSocket is not open');
     }
 
-    if (this.ws && this.ws.readyState === WebSocket.OPEN && items.length > 0) {
-      const tokensStr = items.map((i) => `${i.exchange}|${i.token}`).join('&');
-      this.ws.send(JSON.stringify({ type: 'mws', scrips: tokensStr, channelnum: 1 }));
+    const indexTokens = tokens.filter((t) => t.isIndex);
+    const scripTokens = tokens.filter((t) => !t.isIndex);
+
+    if (indexTokens.length > 0) {
+      const inputtoken = indexTokens.map((t) => `${t.exchange}|${t.token}`).join(',');
+      this.ws.send(
+        JSON.stringify({
+          event: 'subscribeIndices',
+          inputtoken,
+          ack_symbol: true
+        })
+      );
     }
+
+    // Kotak enforces max 3,000 subscribed tokens total; send in batches of 500
+    const cappedScrips = scripTokens.slice(0, 2990);
+    if (scripTokens.length > 2990) {
+      logger.warn(`Capping option subscriptions from ${scripTokens.length} to 2990 (Kotak 3,000-token limit)`);
+    }
+
+    const chunkSize = 500;
+    for (let i = 0; i < cappedScrips.length; i += chunkSize) {
+      const chunk = cappedScrips.slice(i, i + chunkSize);
+      const inputtoken = chunk.map((t) => `${t.exchange}|${t.token}`).join(',');
+      this.ws.send(
+        JSON.stringify({
+          event: 'subscribeScrips',
+          inputtoken,
+          ack_symbol: true
+        })
+      );
+    }
+
+    logger.info(
+      `Sent native_batch subscriptions (${indexTokens.length} indices, ${cappedScrips.length} option contracts)`
+    );
+  }
+
+  getQuote(exchange, token) {
+    return this.latestQuotes.get(`${exchange}|${token}`) || null;
   }
 
   disconnect() {
-    if (this.mockTimer) {
-      clearInterval(this.mockTimer);
-      this.mockTimer = null;
-    }
     if (this.ws) {
-      this.ws.close();
+      try {
+        this.ws.close();
+      } catch (_) {}
       this.ws = null;
     }
   }
