@@ -115,39 +115,41 @@ class BrokerAdapter extends EventEmitter {
     if (urls.length === 0) {
       const todayIst = logger.getIstParts().dateStr;
       const base = `https://lapi.kotaksecurities.com/wso2-scripmaster/v1/prod/${todayIst}/transformed`;
-      urls = [
-        `${base}/nse_fo.csv`,
-        `${base}/bse_fo.csv`,
-        `${base}/nse_cm.csv`,
-        `${base}/bse_cm.csv`
-      ];
+      urls = [`${base}/nse_fo.csv`, `${base}/bse_fo.csv`];
     }
 
+    const allowedSymbols = new Set(["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"]);
+
     for (const url of urls) {
-      if (url.includes("nse_fo") || url.includes("bse_fo") || url.includes("nse_cm") || url.includes("bse_cm")) {
-        const csvRes = await axios.get(url);
-        const key = url.includes("nse_fo")
-          ? "nse_fo"
-          : url.includes("bse_fo")
-          ? "bse_fo"
-          : url.includes("nse_cm")
-          ? "nse_cm"
-          : "bse_cm";
-        this.scripCache.set(key, this.parseCsvRows(csvRes.data));
-        logger.info(`Loaded scrip master: ${key} (${this.scripCache.get(key).length} contracts)`);
-      }
+      if (!url.includes("nse_fo") && !url.includes("bse_fo")) continue;
+      const key = url.includes("nse_fo") ? "nse_fo" : "bse_fo";
+      const csvRes = await axios.get(url, { responseType: "text" });
+      const filtered = this.parseFilteredCsvRows(csvRes.data, allowedSymbols);
+      this.scripCache.set(key, filtered);
+      logger.info(`Loaded scrip master: ${key} (${filtered.length} relevant contracts)`);
     }
   }
 
-  parseCsvRows(rawText) {
-    const lines = rawText.split(/\r?\n/).filter(Boolean);
-    const headers = lines[0].split(',').map((h) => h.trim());
-    return lines.slice(1).map((line) => {
-      const cols = line.split(',');
-      const row = {};
-      headers.forEach((h, i) => (row[h] = (cols[i] || '').trim()));
-      return row;
-    });
+  parseFilteredCsvRows(rawText, allowedSymbols) {
+    const lines = rawText.split(/\r?\n/);
+    if (lines.length < 2) return [];
+    const headers = lines[0].split(",").map((h) => h.trim());
+    const symIdx = headers.findIndex((h) => h === "pSymbolName" || h === "pSymbol");
+    const rows = [];
+
+    for (let i = 1; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line) continue;
+      const cols = line.split(",");
+      const sym = symIdx >= 0 ? (cols[symIdx] || "").trim().toUpperCase() : "";
+      if (symIdx >= 0 && !allowedSymbols.has(sym)) continue;
+      const obj = {};
+      for (let j = 0; j < headers.length; j++) {
+        obj[headers[j]] = (cols[j] || "").trim();
+      }
+      rows.push(obj);
+    }
+    return rows;
   }
 
   openWebSocket() {
